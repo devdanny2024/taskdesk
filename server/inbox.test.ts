@@ -24,10 +24,7 @@ const { inboxThreadNote } = await import('./prompts.ts');
 const sync = await import('./inboxsync.ts');
 const manager = await import('./inboxmanager.ts');
 const { inboxManagerNote } = await import('./prompts.ts');
-const until = async (ok: () => unknown, ms = 3000) => {
-  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 10))) if (ok()) return;
-  assert.fail('timed out');
-};
+import { until } from './testuntil.ts';
 
 const agentCtx = { ...LOCAL_CTX, via: 'agent-task' };
 const api = async (method: 'GET' | 'POST' | 'DELETE', p: string, body?: Record<string, unknown>, ctx = LOCAL_CTX) => {
@@ -161,9 +158,9 @@ test('Slack sub-threads show under the message they answer', () => {
 test('snoozed threads come back when their time is up', async () => {
   const src = inbox.readInbox(null).sources[0];
   const t = (await api('POST', '/api/inbox/threads', { source: src.id, ext: 't3', state: 'fyi', messages: [{ id: 'z', from: 'C', at: 1, text: 'hi' }] }, agentCtx)).body;
-  await api('POST', `/api/inbox/threads/${t.id}`, { snoozeUntil: Date.now() + 1000, unread: false });
+  await api('POST', `/api/inbox/threads/${t.id}`, { snoozeUntil: Date.now() + 60_000, unread: false });
   assert.equal(inbox.wakeSnoozed(null, Date.now()).length, 0);
-  assert.equal(inbox.wakeSnoozed(null, Date.now() + 5000).length, 1);
+  assert.equal(inbox.wakeSnoozed(null, Date.now() + 120_000).length, 1);
   const full = inbox.findThread(null, t.id)!;
   assert.equal(full.state, 'needs');
   assert.equal(full.unread, true);
@@ -180,7 +177,7 @@ test('a new message from someone else: no session of its own; the Inbox manager 
   assert.equal(inbox.findThread(null, t.id)!.researching, undefined);
   // Ann answers: the manager's round takes it; the conversation gets no session.
   t = (await api('POST', '/api/inbox/threads', { source: src.id, ext: 'a1', messages: [{ id: 'm2', from: 'Ann', at: 2, text: 'Price for 12 months?' }] }, agentCtx)).body;
-  await until(() => inbox.findThread(null, t.id)!.researching);
+  await until('thread researching', () => inbox.findThread(null, t.id)!.researching, 3000, { poll: 10 });
   const full = inbox.findThread(null, t.id)!;
   assert.equal(full.task, undefined, 'no session per conversation');
   assert.equal(listTasks().length, tasks, 'no new task: the manager is the one from before');
@@ -430,6 +427,32 @@ test('the mirror: what the person does goes to Gmail and Slack, and the Gmail in
   await api('POST', `/api/inbox/threads/${th('b').id}`, { state: 'done' });
   inbox.applyMirror(null, src.id, { inbox: ['a', 'b'], unread: [], complete: true }, now + 1000);
   assert.equal(th('b').state, 'done');
+});
+
+test('archived in Gmail: the conversation\'s idle session leaves Needs you too; back in the Gmail inbox brings it back (#1597)', async () => {
+  const { createTask, updateTask } = await import('./store.ts');
+  const src = (await api('POST', '/api/inbox/sources', { channel: 'email', account: 'mirror-1597@example.com' })).body.source;
+  const now = Date.now();
+  const m = (ext: string) => ({ ext, people: ['Ann'], messages: [{ id: `${ext}a`, from: 'Ann', fromMe: false, at: 10, text: 'FYI' }] });
+  sync.applyResults(null, [{ id: src.id, ok: true, cursor: '1', threads: [m('f1'), m('f2')], inbox: ['f1', 'f2'], unread: [], inboxComplete: true }], now);
+  const th = (ext: string) => inbox.readInbox(null).threads.find((t) => t.source === src.id && t.ext === ext)!;
+  // Two listed sessions in Needs you: one idle (sorted FYI, no draft), one with a card that waits for the person.
+  const idle = createTask({ prompt: 'x', cwd: dir, channel: 'inbox', title: 'Ann' } as never);
+  const asks = createTask({ prompt: 'x', cwd: dir, channel: 'inbox', title: 'Ann 2' } as never);
+  inbox.linkThreadTask(null, th('f1').id, idle.id);
+  inbox.linkThreadTask(null, th('f2').id, asks.id);
+  updateTask(idle.id, { status: 'input', listed: true });
+  updateTask(asks.id, { status: 'input', listed: true, asking: true });
+  await api('POST', `/api/inbox/threads/${th('f1').id}`, { state: 'fyi' }, agentCtx);
+  // Both archived in Gmail: Done here; the idle session goes to the archive, the one that asks stays.
+  sync.applyResults(null, [{ id: src.id, ok: true, cursor: '2', threads: [], inbox: [], unread: [], inboxComplete: true }], now + 60_000);
+  assert.deepEqual([th('f1').state, th('f2').state], ['done', 'done']);
+  assert.equal(getTask(idle.id)!.status, 'archived');
+  assert.notEqual(getTask(asks.id)!.status, 'archived');
+  // Moved back into the Gmail inbox: the session comes back with it.
+  sync.applyResults(null, [{ id: src.id, ok: true, cursor: '3', threads: [], inbox: ['f1'], unread: [], inboxComplete: true }], now + 120_000);
+  assert.equal(th('f1').state, 'needs');
+  assert.equal(getTask(idle.id)!.status, 'input');
 });
 
 test('answered: a reply in one Slack thread of a DM does not close the DM', () => {
